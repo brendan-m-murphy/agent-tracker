@@ -88,3 +88,11 @@ Agents should wake only when new evidence exists.
   Clients must not mount, copy, or open the leader SQLite file.
 - Follower state is read-only until an explicit leadership migration promotes a
   different checkout.
+
+## 2026-06-15 SSH Remote Tracker Client
+
+- Added the first read-only SSH remote tracker path: leader-side
+  `remote-operation` reads a JSON envelope from stdin, and client-side
+  `remote-ssh` sends an envelope to a BP1 leader command over SSH.
+- Mutating remote operations are deliberately rejected until remote-operation
+  idempotency is implemented outside the task-ingest command contract.

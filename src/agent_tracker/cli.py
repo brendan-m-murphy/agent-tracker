@@ -33,6 +33,12 @@ from agent_tracker.models import (
     INTERVENTION_REASONS,
     INTERVENTION_STATES,
 )
+from agent_tracker.remote import (
+    RemoteSshTarget,
+    build_remote_operation_request,
+    dispatch_remote_operation,
+    remote_tracker_ssh_operation,
+)
 from agent_tracker.rendering import HumanOutputRenderer
 from agent_tracker.service import STRUCTURED_INTAKE_KINDS, Coordinator
 
@@ -543,6 +549,86 @@ def command_process_task_ingest(args: argparse.Namespace) -> int:
         return 0
     human_renderer().task_ingest(result)
     return 0
+
+
+def command_remote_operation(args: argparse.Namespace) -> int:
+    coord = coordinator(args)
+    raw = sys.stdin.read()
+    try:
+        request = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        request = {
+            "schema_version": 1,
+            "request_id": "",
+            "project_id": coord.config.project_id,
+            "operation": "",
+            "payload": {},
+        }
+        response = dispatch_remote_operation(coord, request)
+        response["status"] = "rejected"
+        response["error"] = {
+            "code": "invalid_payload",
+            "message": str(exc),
+            "retryable": False,
+            "detail": {},
+        }
+        response["result"] = None
+    else:
+        if not isinstance(request, dict):
+            request = {
+                "schema_version": 1,
+                "request_id": "",
+                "project_id": coord.config.project_id,
+                "operation": "",
+                "payload": {},
+            }
+            response = dispatch_remote_operation(coord, request)
+            response["status"] = "rejected"
+            response["error"] = {
+                "code": "invalid_payload",
+                "message": "remote operation request must be a JSON object",
+                "retryable": False,
+                "detail": {},
+            }
+            response["result"] = None
+        else:
+            response = dispatch_remote_operation(coord, request)
+    print_json(response)
+    return 0 if response.get("status") == "succeeded" else 1
+
+
+def command_remote_ssh(args: argparse.Namespace) -> int:
+    payload = parse_json_object(args.payload_json, "payload-json")
+    project_id = args.project_id.strip()
+    if not project_id and args.config:
+        project_id = load_config(args.config).project_id
+    if not project_id:
+        raise ValueError("project id is required; pass --project-id or --config")
+    request = build_remote_operation_request(
+        project_id=project_id,
+        operation=args.operation,
+        actor_id=args.actor,
+        actor_role=args.role,
+        request_id=args.request_id,
+        idempotency_key=args.idempotency_key,
+        payload=payload,
+    )
+    response = remote_tracker_ssh_operation(
+        RemoteSshTarget(
+            host=args.host,
+            username=args.username,
+            port=args.port,
+            known_hosts=args.known_hosts,
+            client_keys=tuple(args.client_key or []),
+            remote_path=args.remote_path,
+            remote_config=args.remote_config,
+            agent_tracker_command=args.remote_command,
+            timeout_seconds=args.timeout_seconds,
+        ),
+        request,
+    )
+    print_json(response)
+    return 0 if response.get("status") == "succeeded" else 1
 
 
 def command_list_workspaces(args: argparse.Namespace) -> int:
@@ -1854,6 +1940,37 @@ def build_parser() -> argparse.ArgumentParser:
     process_task_ingest.add_argument("--limit", type=int, default=0)
     process_task_ingest.add_argument("--json", action="store_true")
     process_task_ingest.set_defaults(func=command_process_task_ingest)
+
+    remote_operation = sub.add_parser(
+        "remote-operation",
+        help="Apply one remote tracker operation request from stdin on the leader.",
+    )
+    add_common(remote_operation)
+    remote_operation.add_argument("--json", action="store_true")
+    remote_operation.set_defaults(func=command_remote_operation)
+
+    remote_ssh = sub.add_parser(
+        "remote-ssh",
+        help="Call a remote tracker leader over SSH with a JSON operation envelope.",
+    )
+    remote_ssh.add_argument("--config", default="")
+    remote_ssh.add_argument("--project-id", default="")
+    remote_ssh.add_argument("--host", required=True)
+    remote_ssh.add_argument("--username", default="")
+    remote_ssh.add_argument("--port", type=int, default=0)
+    remote_ssh.add_argument("--known-hosts", default="")
+    remote_ssh.add_argument("--client-key", action="append", default=[])
+    remote_ssh.add_argument("--remote-path", required=True)
+    remote_ssh.add_argument("--remote-config", required=True)
+    remote_ssh.add_argument("--remote-command", default="agent-tracker")
+    remote_ssh.add_argument("--operation", required=True)
+    remote_ssh.add_argument("--payload-json", default="{}")
+    remote_ssh.add_argument("--request-id", default="")
+    remote_ssh.add_argument("--idempotency-key", default="")
+    remote_ssh.add_argument("--actor", required=True)
+    remote_ssh.add_argument("--role", default="")
+    remote_ssh.add_argument("--timeout-seconds", type=int, default=30)
+    remote_ssh.set_defaults(func=command_remote_ssh)
 
     list_workspaces = sub.add_parser(
         "list-workspaces",

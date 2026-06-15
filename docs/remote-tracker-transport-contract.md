@@ -116,8 +116,8 @@ Every response is one JSON object.
   "audit_id": null,
   "leader": {
     "host": "bp1",
-    "config_path": "/group/chem/acrg/brendan_for_codex/agent-tracker/tracking/project.json",
-    "db_path": "/group/chem/acrg/brendan_for_codex/agent-tracker/tracking/state.sqlite"
+    "config_path": "/group/chem/acrg/brendan_for_codex/tracking/project.json",
+    "db_path": "/group/chem/acrg/brendan_for_codex/tracking/state.sqlite"
   },
   "result": {
     "ready": ["bp1-remote-tracker-transport-contract"],
@@ -177,10 +177,10 @@ transactions, SQLite connections, table names, or migration helpers.
 
 | Operation | Mutation | Required payload | Result |
 | --- | --- | --- | --- |
-| `status` | No | `recover_stale_leases` | `Coordinator.status_payload()` |
-| `overview` | No | `limit`, `recover_stale_leases` | `Coordinator.overview_payload()` |
-| `task` | No | `task_id`, `recover_stale_leases` | `Coordinator.task_detail_payload()` |
-| `ready_tasks` | No | `limit`, `repo`, `role`, `recover_stale_leases` | ready task states |
+| `status` | No | none | `Coordinator.status_payload()` |
+| `overview` | No | `limit` | `Coordinator.overview_payload()` |
+| `task` | No | `task_id` | `Coordinator.task_detail_payload()` |
+| `ready_tasks` | No | `limit`, `repo`, `role` | ready task states |
 | `render_prompt` | No | `task_id`, `markdown` | rendered task prompt |
 | `completion_integrity` | No | none | completion integrity diagnostics |
 | `claim` | Yes | `task_id`, `repo`, `role`, `lease_seconds` | lease token and expiry |
@@ -207,7 +207,9 @@ transactions, SQLite connections, table names, or migration helpers.
 
 Mutation operations must call the same `Coordinator` methods used by local CLI
 commands. Read operations may return the same JSON payloads already used by CLI,
-MCP, and renderers.
+MCP, and renderers. Remote read payloads must not request
+`recover_stale_leases`; stale lease recovery mutates leader state and must go
+through an explicitly idempotent mutation path.
 
 Authority hints in `actor.role` or `actor.metadata` are audit context until
 explicit authority enforcement exists. Implementations must not claim that a
@@ -238,13 +240,30 @@ Example client command shape:
 
 ```bash
 ssh bp1 \
-  'cd /group/chem/acrg/brendan_for_codex/agent-tracker && \
+  'cd /group/chem/acrg/brendan_for_codex && \
    uv run agent-tracker remote-operation --config tracking/project.json --json' \
   < request.json
 ```
 
-The concrete command name can change during implementation, but the contract is
-stable:
+The local client helper wraps the same exchange:
+
+```bash
+agent-tracker remote-ssh \
+  --project-id agent-tracker-self \
+  --host bp1 \
+  --remote-path /group/chem/acrg/brendan_for_codex \
+  --remote-config tracking/project.json \
+  --remote-command "uv run agent-tracker" \
+  --operation status \
+  --payload-json '{}' \
+  --actor dl6h-codex
+```
+
+The implementation currently supports the read operations in the operation
+table. Mutating remote operations are rejected until remote-operation
+idempotency is persisted independently of task-ingest idempotency.
+
+The SSH binding is stable:
 
 - stdin is the operation envelope;
 - stdout is the response envelope;
@@ -319,6 +338,8 @@ serving local read-only results.
 - The leader SQLite database is opened only on the leader host.
 - Clients send domain operation envelopes and never raw SQL or database files.
 - Mutating operations go through `Coordinator` and the repository boundary.
+- The initial SSH client supports read operations and rejects mutations until
+  remote-operation idempotency is implemented.
 - Response envelopes are parseable and safe for CLI, MCP, SSH, and REST
   adapters.
 - Subordinate worker task-ingest and event spool remain separate contracts.

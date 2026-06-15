@@ -1304,6 +1304,30 @@ See [](remote-tracker-transport-contract.md) for the operation envelope,
 supported operations, error codes, idempotency expectations, and how this
 leader-client path differs from subordinate worker task-ingest and event spool.
 
+The leader side reads one request envelope from stdin and writes one response
+envelope to stdout:
+
+```bash
+uv run agent-tracker remote-operation --config tracking/project.json --json < request.json
+```
+
+The SSH client helper sends the same envelope to the leader command:
+
+```bash
+uv run --extra ssh agent-tracker remote-ssh \
+  --project-id agent-tracker-self \
+  --host bp1 \
+  --remote-path /group/chem/acrg/brendan_for_codex \
+  --remote-config tracking/project.json \
+  --remote-command "uv run agent-tracker" \
+  --operation overview \
+  --payload-json '{"limit": 5}' \
+  --actor dl6h-codex
+```
+
+This first SSH client supports read operations. Mutating remote operations are
+rejected until remote-operation idempotency is implemented.
+
 ## Export Audit State
 
 Write a snapshot:

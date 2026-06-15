@@ -43,6 +43,12 @@ from agent_tracker.models import (  # noqa: E402
     TaskRecord,
     TaskState,
 )
+from agent_tracker.remote import (  # noqa: E402
+    RemoteSshTarget,
+    build_remote_operation_request,
+    dispatch_remote_operation,
+    remote_tracker_ssh_operation,
+)
 from agent_tracker.rendering import HumanOutputRenderer  # noqa: E402
 from agent_tracker.repositories import CoordinatorRepository  # noqa: E402
 from agent_tracker.service import Coordinator  # noqa: E402
@@ -1232,6 +1238,215 @@ def test_coordinator_rejects_db_path_with_injected_repository(tmp_path: Path) ->
         )
 
     assert not config.db_path.exists()
+
+
+def test_remote_operation_status_dispatch_uses_leader_coordinator(tmp_path: Path) -> None:
+    """Remote tracker reads dispatch through the leader-side coordinator."""
+    config = load_config(write_project(tmp_path))
+    coord = Coordinator(config)
+    coord.import_tasks()
+    request = build_remote_operation_request(
+        project_id=config.project_id,
+        operation="status",
+        actor_id="local-client",
+        request_id="req-status",
+        payload={"recover_stale_leases": False},
+    )
+
+    response = dispatch_remote_operation(coord, request, leader_host="bp1")
+
+    assert response["status"] == "succeeded"
+    assert response["leader"]["host"] == "bp1"
+    assert response["error"] is None
+    assert "ready" in response["result"]["ready"]
+
+
+def test_remote_operation_rejects_project_mismatch_before_result(tmp_path: Path) -> None:
+    """Remote requests cannot target a different project id."""
+    config = load_config(write_project(tmp_path))
+    coord = Coordinator(config)
+    coord.import_tasks()
+    request = build_remote_operation_request(
+        project_id="other-project",
+        operation="status",
+        actor_id="local-client",
+        request_id="req-mismatch",
+    )
+
+    response = dispatch_remote_operation(coord, request)
+
+    assert response["status"] == "rejected"
+    assert response["error"]["code"] == "project_mismatch"
+    assert response["result"] is None
+
+
+def test_remote_operation_rejects_mutation_until_idempotency_lands(tmp_path: Path) -> None:
+    """The first SSH adapter does not pretend mutating retries are safe."""
+    config = load_config(write_project(tmp_path))
+    coord = Coordinator(config)
+    coord.import_tasks()
+    request = build_remote_operation_request(
+        project_id=config.project_id,
+        operation="claim",
+        actor_id="local-client",
+        request_id="req-claim",
+        idempotency_key="local-client:claim:ready:1",
+        payload={"task_id": "ready", "lease_seconds": 7200},
+    )
+
+    response = dispatch_remote_operation(coord, request)
+
+    assert response["status"] == "rejected"
+    assert response["error"]["code"] == "authority_required"
+    assert coord.get_task("ready").state == "ready"
+
+
+def test_remote_operation_rejects_stale_lease_recovery_read(tmp_path: Path) -> None:
+    """Remote read operations cannot sneak in stale-lease recovery writes."""
+    config = load_config(write_project(tmp_path))
+    coord = Coordinator(config)
+    coord.import_tasks()
+    claim = coord.claim(agent_id="agent-1", task_id="ready")
+    with coord.store.transaction(immediate=True) as conn:
+        conn.execute(
+            """
+            UPDATE tasks
+            SET lease_expires_at = ?
+            WHERE project_id = ? AND task_id = ?
+            """,
+            ("2000-01-01T00:00:00+00:00", config.project_id, "ready"),
+        )
+    request = build_remote_operation_request(
+        project_id=config.project_id,
+        operation="status",
+        actor_id="local-client",
+        request_id="req-stale-recovery",
+        payload={"recover_stale_leases": True},
+    )
+
+    response = dispatch_remote_operation(coord, request)
+
+    assert response["status"] == "rejected"
+    assert response["error"]["code"] == "authority_required"
+    with coord.store.transaction() as conn:
+        inspected = conn.execute(
+            "SELECT status, lease_token FROM tasks WHERE project_id = ? AND task_id = ?",
+            (config.project_id, "ready"),
+        ).fetchone()
+    assert inspected["status"] == "claimed"
+    assert inspected["lease_token"] == claim.lease_token
+
+
+def test_remote_operation_cli_reads_stdin_and_writes_envelope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The leader CLI accepts one JSON envelope on stdin and prints one response."""
+    config_path = write_project(tmp_path)
+    config = load_config(config_path)
+    Coordinator(config).import_tasks()
+    request = build_remote_operation_request(
+        project_id=config.project_id,
+        operation="ready_tasks",
+        actor_id="local-client",
+        request_id="req-ready",
+        payload={"repo": "library", "role": "worker"},
+    )
+    stdout = StringIO()
+    stderr = StringIO()
+    monkeypatch.setattr(sys, "stdin", StringIO(json.dumps(request)))
+
+    with redirect_stdout(stdout), redirect_stderr(stderr):
+        code = cli.main(["remote-operation", "--config", str(config_path), "--json"])
+
+    response = json.loads(stdout.getvalue())
+    assert code == 0
+    assert stderr.getvalue() == ""
+    assert response["status"] == "succeeded"
+    assert [task["id"] for task in response["result"]["tasks"]] == ["ready"]
+
+
+def test_remote_ssh_client_calls_loopback_leader(tmp_path: Path) -> None:
+    """The SSH client sends JSON to the leader command and parses the response."""
+    asyncssh = pytest.importorskip("asyncssh")
+    config_path = write_project(tmp_path)
+    config = load_config(config_path)
+    Coordinator(config).import_tasks()
+    remote_command = (
+        f"PYTHONPATH={shlex.quote(str(ROOT / 'src'))} "
+        f"{shlex.quote(sys.executable)} -m agent_tracker.cli"
+    )
+
+    with LoopbackSSHWorkerServer(tmp_path, asyncssh) as server:
+        code, stdout, stderr = run_cli_captured(
+            [
+                "remote-ssh",
+                "--project-id",
+                config.project_id,
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(server.port),
+                "--username",
+                "agent",
+                "--known-hosts",
+                "none",
+                "--remote-path",
+                str(ROOT),
+                "--remote-config",
+                str(config_path),
+                "--remote-command",
+                remote_command,
+                "--operation",
+                "status",
+                "--payload-json",
+                "{}",
+                "--request-id",
+                "req-ssh-status",
+                "--actor",
+                "local-client",
+            ]
+        )
+
+    response = json.loads(stdout)
+    assert code == 0
+    assert stderr == ""
+    assert response["status"] == "succeeded"
+    assert response["request_id"] == "req-ssh-status"
+    assert "ready" in response["result"]["ready"]
+    assert server.stdin
+    sent_request = json.loads(server.stdin[0])
+    assert sent_request["operation"] == "status"
+    assert sent_request["project_id"] == config.project_id
+
+
+def test_remote_ssh_client_reports_non_json_stdout(tmp_path: Path) -> None:
+    """Transport failures return a response envelope instead of raising."""
+    asyncssh = pytest.importorskip("asyncssh")
+    request = build_remote_operation_request(
+        project_id="toy",
+        operation="status",
+        actor_id="local-client",
+        request_id="req-bad-stdout",
+    )
+    with LoopbackSSHWorkerServer(tmp_path, asyncssh) as server:
+        response = remote_tracker_ssh_operation(
+            RemoteSshTarget(
+                host="127.0.0.1",
+                port=server.port,
+                username="agent",
+                known_hosts="none",
+                remote_path=str(tmp_path),
+                remote_config="project.json",
+                agent_tracker_command="printf not-json",
+            ),
+            request,
+        )
+
+    assert response["status"] == "failed"
+    assert response["leader"]["host"] == "127.0.0.1"
+    assert response["error"]["code"] == "leader_unavailable"
+    assert "non-JSON" in response["error"]["message"]
 
 
 def test_overview_payload_groups_tasks_with_audit_backed_recent_completion(
