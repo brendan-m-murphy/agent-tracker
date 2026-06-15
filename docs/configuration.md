@@ -104,6 +104,11 @@ when replacing a built-in default with project-specific behavior.
   "exporter": "agent_tracker.exporters:JsonSnapshotExporter",
   "pr_notification_setup_checker": "plugins.notifications:DemoSetupChecker",
   "export_path": "exports/snapshot.json",
+  "tracker_authority": {
+    "role": "leader",
+    "tracker_id": "bp1",
+    "generation": "travel-2026-06-15"
+  },
   "notifications": {
     "github": {
       "allow_live": false
@@ -149,6 +154,7 @@ when replacing a built-in default with project-specific behavior.
 | `exporter` | No | `agent_tracker.exporters:JsonSnapshotExporter` | Plugin that writes audit snapshots. |
 | `pr_notification_setup_checker` | No | Built-in local Git and `gh` diagnostics | Plugin that checks whether PR notification delivery is safe. |
 | `export_path` | No | `agent-tracker-snapshot.json` | Output path used by the default JSON exporter. Relative paths resolve below `state_root`. |
+| `tracker_authority` | No | `{"role": "leader"}` | Leader/follower metadata used to prevent split-brain SQLite writes during machine migration. |
 | `notifications` | No | None | Optional notification settings. `notifications.github.allow_live` must be `true` before setup diagnostics report live PR comments as supported. `notifications.github.prepared_payload_path` can override the prepared PR payload output path. |
 | `spool` | No | None | Spool paths for `pull-spool` and `ingest-spool`. Relative paths resolve below `state_root`. |
 | `commands` | No | `commands/...` below `state_root` | Task-ingest command request, archive, and response paths for mediated queue mutations from remote or non-canonical agents. |
@@ -214,6 +220,20 @@ Do not use `AGENT_TRACKER_DB` or a copied config to redirect mutating commands
 to a sandbox-local database unless you are deliberately inspecting or testing a
 separate throwaway project. Production coordination should keep leases,
 evidence, and audit rows in the configured canonical database.
+
+## Tracker Leadership
+
+`tracker_authority.role` controls whether a configured checkout is allowed to
+write live tracker state:
+
+- `leader` is the default and may mutate state when the existing canonical
+  config and database checks also pass.
+- `follower` is read-only. It must set `leader_id` and refuses all coordinator
+  mutations, including `--recover-stale-leases`.
+
+Use follower configs for copied snapshots while traveling or while comparing a
+previous leader after migration. See [](tracker-leadership.md) for the
+BP1-to-local migration runbook and follower consistency checks.
 
 ## Coordination Policy
 

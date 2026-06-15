@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -20,8 +21,10 @@ DEFAULT_COORDINATION_POLICY = {
     "worktree_mode": "one_task_per_worktree",
     "pr_mode": "one_task_per_pr",
 }
+DEFAULT_TRACKER_AUTHORITY = {"role": "leader"}
 COORDINATION_WORKTREE_MODES = {"one_task_per_worktree", "shared_worktree_serial"}
 COORDINATION_PR_MODES = {"one_task_per_pr", "batch_pr_allowed"}
+TRACKER_AUTHORITY_ROLES = {"leader", "follower"}
 
 _TEXT_FIELDS = {
     "project_id",
@@ -41,6 +44,20 @@ _TEXT_FIELDS = {
     "spool_done",
     "spool_error",
 }
+_TRACKER_AUTHORITY_TEXT_FIELDS = {
+    "role",
+    "tracker_id",
+    "leader_id",
+    "generation",
+    "epoch",
+    "snapshot_id",
+    "snapshot_created_at",
+    "source_config_path",
+    "source_db_path",
+    "promoted_at",
+    "promoted_by",
+}
+_TRACKER_AUTHORITY_FIELDS = _TRACKER_AUTHORITY_TEXT_FIELDS | {"max_snapshot_age_seconds"}
 _SPOOL_PATH_FIELDS = {"inbox", "done", "error", "remote_inbox"}
 _SPOOL_SSH_TEXT_FIELDS = {"username", "password", "known_hosts"}
 _COMMAND_PATH_FIELDS = {"inbox", "processing", "done", "error", "responses"}
@@ -73,6 +90,9 @@ class ProjectConfig:
     task_source_root: Path | None = None
     canonical_config_path: Path | None = None
     config_schema_version: int = SUPPORTED_CONFIG_SCHEMA_VERSION
+    tracker_authority: dict[str, Any] = field(
+        default_factory=lambda: dict(DEFAULT_TRACKER_AUTHORITY)
+    )
     coordination_policy: dict[str, str] = field(
         default_factory=lambda: dict(DEFAULT_COORDINATION_POLICY)
     )
@@ -106,6 +126,12 @@ class ProjectConfig:
 
     def mutation_refusal_reason(self, db_path: str | Path | None = None) -> str:
         """Return a non-empty reason when a mutating operation is not allowed."""
+        if self.tracker_authority.get("role", "leader") == "follower":
+            leader = self.tracker_authority.get("leader_id") or "configured leader"
+            return (
+                "mutating commands are refused because this tracker is a "
+                f"read-only follower of {leader}; promote it to leader before writing"
+            )
         if self.canonical_config_path is not None:
             current = self.effective_config_path.resolve()
             canonical = self.canonical_config_path.resolve()
@@ -133,6 +159,13 @@ class ProjectConfig:
         }
         if self.canonical_config_path is not None:
             summary["canonical_config_path"] = str(self.canonical_config_path)
+        if self.tracker_authority:
+            summary["tracker_authority_role"] = str(
+                self.tracker_authority.get("role", "leader")
+            )
+            leader_id = str(self.tracker_authority.get("leader_id", "")).strip()
+            if leader_id:
+                summary["tracker_authority_leader_id"] = leader_id
         if "task_plan_path" in self.raw:
             summary["task_source_path"] = str(self.resolve_task_source_path("task_plan_path"))
         return summary
@@ -162,6 +195,7 @@ def load_config(path: str | Path) -> ProjectConfig:
         raise ValueError("project config must be a JSON object")
     config_schema_version = _config_schema_version(data)
     _validate_text_fields(data)
+    tracker_authority = _tracker_authority(data)
     _validate_spool(data)
     _validate_commands(data)
     _validate_workspaces(data)
@@ -169,6 +203,7 @@ def load_config(path: str | Path) -> ProjectConfig:
     coordination_policy = _coordination_policy(data)
     raw = dict(data)
     raw["config_schema_version"] = config_schema_version
+    raw["tracker_authority"] = dict(tracker_authority)
     root = config_path.parent
     project_id = _required_text(data, "project_id")
     name = _optional_text(data, "name") or project_id
@@ -200,6 +235,7 @@ def load_config(path: str | Path) -> ProjectConfig:
         state_root=state_root,
         task_source_root=task_source_root,
         canonical_config_path=canonical_config_path,
+        tracker_authority=tracker_authority,
         coordination_policy=coordination_policy,
     )
 
@@ -242,6 +278,62 @@ def _validate_text_fields(data: dict[str, Any]) -> None:
     for key in _TEXT_FIELDS:
         if key in data:
             _optional_text(data, key)
+
+
+def _tracker_authority(data: dict[str, Any]) -> dict[str, Any]:
+    """Return validated tracker leadership metadata."""
+    if "tracker_authority" not in data or data["tracker_authority"] is None:
+        return dict(DEFAULT_TRACKER_AUTHORITY)
+    authority = data["tracker_authority"]
+    if not isinstance(authority, dict):
+        raise ValueError("config field 'tracker_authority' must be an object")
+    unknown = sorted(set(authority) - _TRACKER_AUTHORITY_FIELDS)
+    if unknown:
+        joined = ", ".join(unknown)
+        raise ValueError(f"unknown tracker_authority field: {joined}")
+    result: dict[str, Any] = dict(DEFAULT_TRACKER_AUTHORITY)
+    for key in _TRACKER_AUTHORITY_TEXT_FIELDS:
+        if key in authority and authority[key] is not None:
+            if not isinstance(authority[key], str):
+                raise ValueError(f"config field 'tracker_authority.{key}' must be a string")
+            result[key] = authority[key].strip()
+    role = str(result.get("role") or "leader")
+    if role not in TRACKER_AUTHORITY_ROLES:
+        joined = ", ".join(sorted(TRACKER_AUTHORITY_ROLES))
+        raise ValueError(f"config field 'tracker_authority.role' must be one of: {joined}")
+    result["role"] = role
+    if role == "follower" and not str(result.get("leader_id") or "").strip():
+        raise ValueError("config field 'tracker_authority.leader_id' is required for followers")
+    if "snapshot_created_at" in result and result["snapshot_created_at"]:
+        _parse_tracker_datetime(
+            str(result["snapshot_created_at"]),
+            field_name="tracker_authority.snapshot_created_at",
+        )
+    if "promoted_at" in result and result["promoted_at"]:
+        _parse_tracker_datetime(
+            str(result["promoted_at"]),
+            field_name="tracker_authority.promoted_at",
+        )
+    if (
+        "max_snapshot_age_seconds" in authority
+        and authority["max_snapshot_age_seconds"] is not None
+    ):
+        max_age = authority["max_snapshot_age_seconds"]
+        if isinstance(max_age, bool) or not isinstance(max_age, int) or max_age < 0:
+            raise ValueError(
+                "config field 'tracker_authority.max_snapshot_age_seconds' "
+                "must be a non-negative integer"
+            )
+        result["max_snapshot_age_seconds"] = max_age
+    return result
+
+
+def _parse_tracker_datetime(value: str, *, field_name: str) -> datetime:
+    """Parse a config datetime for validation."""
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"config field '{field_name}' must be an ISO datetime") from exc
 
 
 def _validate_spool(data: dict[str, Any]) -> None:

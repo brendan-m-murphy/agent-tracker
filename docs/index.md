@@ -11,6 +11,7 @@ notebooks
 planning
 task-ingest-command-contract
 remote-tracker-transport-contract
+tracker-leadership
 worker-launch-contract
 remote-spooling-ssh-codex
 task-plans

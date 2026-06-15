@@ -107,6 +107,8 @@ class Coordinator:
 
     def task_states(self, *, recover_stale_leases: bool = False) -> list[TaskState]:
         """Return all evaluated task states."""
+        if recover_stale_leases:
+            self._ensure_mutation_allowed()
         return self._repository.task_states(
             self.config.project_id,
             recover_stale_leases=recover_stale_leases,
@@ -136,6 +138,8 @@ class Coordinator:
 
     def get_task(self, task_id: str, *, recover_stale_leases: bool = False) -> TaskState:
         """Return one evaluated task state."""
+        if recover_stale_leases:
+            self._ensure_mutation_allowed()
         return self._repository.get_task_state(
             self.config.project_id,
             task_id,
@@ -413,6 +417,55 @@ class Coordinator:
             "ok": not issues,
             "issue_count": len(issues),
             "issues": issues,
+        }
+
+    def tracker_authority_payload(self) -> dict[str, Any]:
+        """Return configured tracker authority metadata and write status."""
+        authority = dict(self.config.tracker_authority)
+        role = str(authority.get("role", "leader"))
+        refusal = self.config.mutation_refusal_reason(self._repository.path)
+        return {
+            **authority,
+            "role": role,
+            "write_allowed": not refusal,
+            "mutation_refusal_reason": refusal,
+        }
+
+    def tracker_snapshot_summary(self) -> dict[str, Any]:
+        """Return a stable fingerprint for the current SQLite snapshot."""
+        snapshot = self._repository.consistency_snapshot(self.config.project_id)
+        fingerprint = _snapshot_fingerprint(snapshot)
+        tables = snapshot.get("tables", {})
+        audit = tables.get("audit_log", []) if isinstance(tables, dict) else []
+        tasks = tables.get("tasks", []) if isinstance(tables, dict) else []
+        latest_audit_id = max(
+            (int(item["id"]) for item in audit if isinstance(item, dict) and "id" in item),
+            default=0,
+        )
+        return {
+            "project_id": self.config.project_id,
+            "fingerprint": fingerprint,
+            "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "latest_audit_id": latest_audit_id,
+            "task_count": len(tasks),
+            "audit_count": len(audit),
+        }
+
+    def follower_check_payload(
+        self,
+        *,
+        leader_status: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Return follower consistency diagnostics without mutating state."""
+        authority = self.tracker_authority_payload()
+        local_snapshot = self.tracker_snapshot_summary()
+        consistency = _follower_consistency(authority, local_snapshot, leader_status)
+        return {
+            "project_id": self.config.project_id,
+            "tracker_authority": authority,
+            "local_snapshot": local_snapshot,
+            "leader_status_supplied": leader_status is not None,
+            "consistency": consistency,
         }
 
     def record_event(self, payload: dict[str, Any], *, actor: str = "system") -> bool:
@@ -2055,6 +2108,7 @@ class Coordinator:
             "project_id": self.config.project_id,
             "name": self.config.name,
             "db_path": str(self._repository.path),
+            "tracker_authority": self.tracker_authority_payload(),
             **self.config.path_summary(db_path=self._repository.path),
             "tasks": [state_to_dict(state) for state in states],
             "ready": [state.task.task_id for state in states if state.state == "ready"],
@@ -2096,6 +2150,7 @@ class Coordinator:
             "project_id": self.config.project_id,
             "name": self.config.name,
             "db_path": str(self._repository.path),
+            "tracker_authority": self.tracker_authority_payload(),
             **self.config.path_summary(db_path=self._repository.path),
             "limit": limit,
             "counts": {key: len(value) for key, value in grouped_states.items()},
@@ -2165,6 +2220,177 @@ def _role_matches(state: TaskState, role: str) -> bool:
     if not isinstance(roles, (list, tuple, set)):
         return False
     return role in roles
+
+
+def _snapshot_fingerprint(snapshot: dict[str, Any]) -> str:
+    """Return a stable hash for a snapshot, excluding generation time."""
+    payload = dict(snapshot)
+    payload.pop("generated_at", None)
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
+
+
+def _follower_consistency(
+    authority: dict[str, Any],
+    local_snapshot: dict[str, Any],
+    leader_status: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Evaluate follower consistency from local metadata and optional leader state."""
+    role = str(authority.get("role", "leader"))
+    if role != "follower":
+        return {
+            "status": "leader",
+            "ok": True,
+            "reason": "tracker is configured as leader",
+        }
+    recorded_snapshot = str(authority.get("snapshot_id", "")).strip()
+    local_fingerprint = str(local_snapshot.get("fingerprint", "")).strip()
+    recorded_snapshot_matches = bool(recorded_snapshot) and recorded_snapshot == local_fingerprint
+    if recorded_snapshot and not recorded_snapshot_matches:
+        return {
+            "status": "diverged",
+            "ok": False,
+            "reason": "local SQLite fingerprint does not match recorded follower snapshot_id",
+        }
+    leader_payload = _leader_status_payload(leader_status)
+    if leader_payload is not None:
+        leader_project_id = str(leader_payload.get("project_id", "")).strip()
+        if not leader_project_id:
+            return {
+                "status": "unverified",
+                "ok": True,
+                "reason": "leader payload did not include project_id",
+            }
+        if leader_project_id != str(local_snapshot.get("project_id")):
+            return {
+                "status": "diverged",
+                "ok": False,
+                "reason": "leader project_id does not match follower project_id",
+            }
+        leader_authority = leader_payload.get("tracker_authority")
+        if not isinstance(leader_authority, dict):
+            return {
+                "status": "unverified",
+                "ok": True,
+                "reason": "leader payload did not include tracker_authority metadata",
+            }
+        if leader_authority.get("role") != "leader":
+            return {
+                "status": "unverified",
+                "ok": True,
+                "reason": "leader payload tracker_authority.role is not leader",
+            }
+        expected_leader_id = str(authority.get("leader_id", "")).strip()
+        supplied_leader_id = str(leader_authority.get("tracker_id", "")).strip()
+        if expected_leader_id and supplied_leader_id != expected_leader_id:
+            return {
+                "status": "unverified",
+                "ok": True,
+                "reason": "leader payload tracker_id does not match follower leader_id",
+            }
+        leader_snapshot = leader_payload.get("local_snapshot") or leader_payload.get(
+            "tracker_snapshot"
+        )
+        if not isinstance(leader_snapshot, dict):
+            return {
+                "status": "unverified",
+                "ok": True,
+                "reason": "leader payload did not include a snapshot fingerprint",
+            }
+        leader_fingerprint = str(leader_snapshot.get("fingerprint", "")).strip()
+        if not _is_snapshot_fingerprint(leader_fingerprint):
+            return {
+                "status": "unverified",
+                "ok": True,
+                "reason": "leader payload did not include a valid snapshot fingerprint",
+            }
+        if leader_fingerprint == local_fingerprint:
+            return {
+                "status": "consistent",
+                "ok": True,
+                "reason": "follower snapshot matches leader fingerprint",
+            }
+        if not recorded_snapshot_matches:
+            return {
+                "status": "unverified",
+                "ok": True,
+                "reason": (
+                    "leader has a different fingerprint, but follower config has "
+                    "no matching recorded snapshot_id"
+                ),
+            }
+        return {
+            "status": "stale",
+            "ok": True,
+            "reason": "leader has advanced beyond this follower snapshot",
+        }
+    age_status = _snapshot_age_status(authority)
+    if age_status is not None:
+        return age_status
+    if recorded_snapshot:
+        return {
+            "status": "consistent",
+            "ok": True,
+            "reason": "local SQLite fingerprint matches recorded follower snapshot_id",
+        }
+    return {
+        "status": "unverified",
+        "ok": True,
+        "reason": "follower config has no snapshot_id or leader payload to compare",
+    }
+
+
+def _leader_status_payload(payload: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Return a direct leader/check payload from a possible response envelope."""
+    if not isinstance(payload, dict):
+        return None
+    result = payload.get("result")
+    if isinstance(result, dict):
+        return result
+    return payload
+
+
+def _is_snapshot_fingerprint(value: str) -> bool:
+    """Return whether a value has the expected sha256 fingerprint shape."""
+    prefix = "sha256:"
+    if not value.startswith(prefix):
+        return False
+    digest = value[len(prefix) :]
+    return len(digest) == 64 and all(char in "0123456789abcdefABCDEF" for char in digest)
+
+
+def _snapshot_age_status(authority: dict[str, Any]) -> dict[str, Any] | None:
+    """Return stale/consistent status from configured snapshot age, if present."""
+    max_age = authority.get("max_snapshot_age_seconds")
+    created_at = str(authority.get("snapshot_created_at", "")).strip()
+    if not created_at or max_age is None:
+        return None
+    try:
+        parsed = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+    except ValueError:
+        return {
+            "status": "unverified",
+            "ok": True,
+            "reason": "snapshot_created_at is not parseable",
+        }
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    age_seconds = int((datetime.now(timezone.utc) - parsed).total_seconds())
+    if age_seconds > int(max_age):
+        return {
+            "status": "stale",
+            "ok": True,
+            "reason": "follower snapshot is older than max_snapshot_age_seconds",
+            "age_seconds": age_seconds,
+            "max_snapshot_age_seconds": int(max_age),
+        }
+    return {
+        "status": "consistent",
+        "ok": True,
+        "reason": "local snapshot matches recorded metadata and is within max age",
+        "age_seconds": age_seconds,
+        "max_snapshot_age_seconds": int(max_age),
+    }
 
 
 def _overview_state_to_dict(

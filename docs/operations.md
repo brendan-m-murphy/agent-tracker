@@ -1328,6 +1328,30 @@ uv run --extra ssh agent-tracker remote-ssh \
 This first SSH client supports read operations. Mutating remote operations are
 rejected until remote-operation idempotency is implemented.
 
+## Check Tracker Leadership
+
+Use `check-follower` when a checkout is a read-only follower snapshot, or when
+you are preparing a leadership migration between BP1 and a local machine.
+
+```bash
+agent-tracker check-follower --config tracking/project.json --json
+```
+
+Follower configs refuse all coordinator mutations, including stale lease
+recovery through `--recover-stale-leases`. Read commands still work and include
+`tracker_authority` metadata in JSON status and overview payloads.
+
+To compare a follower with a leader snapshot check:
+
+```bash
+agent-tracker check-follower --config follower/project.json \
+  --leader-json leader-check.json --json
+```
+
+See [](tracker-leadership.md) for the freeze, SQLite copy, verify, promote, and
+old-leader demotion runbook. JSON exports are migration evidence, not restore
+inputs for live SQLite state.
+
 ## Export Audit State
 
 Write a snapshot:

@@ -377,3 +377,6 @@ class CoordinatorRepository(Protocol):
 
     def snapshot(self, project_id: str) -> dict[str, Any]:
         """Return a JSON-friendly project snapshot."""
+
+    def consistency_snapshot(self, project_id: str) -> dict[str, Any]:
+        """Return persisted rows used for tracker consistency fingerprints."""

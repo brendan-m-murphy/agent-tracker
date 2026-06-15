@@ -453,6 +453,33 @@ def command_check_completion_integrity(args: argparse.Namespace) -> int:
     return 1
 
 
+def command_check_follower(args: argparse.Namespace) -> int:
+    coord = coordinator(args)
+    leader_status = _load_optional_json(args.leader_json)
+    payload = coord.follower_check_payload(leader_status=leader_status)
+    if args.json:
+        print_json(payload)
+        return 0 if payload["consistency"]["ok"] else 1
+    consistency = payload["consistency"]
+    print(f"Follower consistency: {consistency['status']}")
+    print(f"  reason: {consistency['reason']}")
+    print(f"  role: {payload['tracker_authority']['role']}")
+    print(f"  snapshot: {payload['local_snapshot']['fingerprint']}")
+    return 0 if consistency["ok"] else 1
+
+
+def _load_optional_json(path: str) -> dict[str, Any] | None:
+    """Load optional JSON from a file path or stdin."""
+    cleaned = path.strip()
+    if not cleaned:
+        return None
+    raw = sys.stdin.read() if cleaned == "-" else Path(cleaned).read_text(encoding="utf-8")
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        raise ValueError("leader JSON payload must be an object")
+    return payload
+
+
 def command_submit_review(args: argparse.Namespace) -> int:
     coord = coordinator(args)
     print_path_report(coord)
@@ -1820,6 +1847,19 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(check_completion)
     check_completion.add_argument("--json", action="store_true")
     check_completion.set_defaults(func=command_check_completion_integrity)
+
+    check_follower = sub.add_parser(
+        "check-follower",
+        help="Check tracker leader/follower authority and follower snapshot consistency.",
+    )
+    add_common(check_follower)
+    check_follower.add_argument(
+        "--leader-json",
+        default="",
+        help="Optional leader check/status JSON file to compare with, or '-' for stdin.",
+    )
+    check_follower.add_argument("--json", action="store_true")
+    check_follower.set_defaults(func=command_check_follower)
 
     submit_review = sub.add_parser(
         "submit-review",

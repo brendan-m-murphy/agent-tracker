@@ -308,8 +308,8 @@ These paths can coexist:
 - That BP1 leader may launch subordinate workers in BP1 workspaces.
 - Those subordinate workers may write task-ingest requests or event files back
   to the BP1 leader's configured command/spool paths.
-- A local follower may export or inspect snapshots when connected, but it does
-  not become writable without an explicit leadership migration.
+- A local follower may inspect state and run follower checks when connected,
+  but it does not become writable without an explicit leadership migration.
 
 Related contracts:
 
@@ -319,8 +319,9 @@ Related contracts:
 
 ## Leadership Migration
 
-Leader migration is an operator action, not automatic failover. A migration
-procedure should:
+Leader migration is an operator action, not automatic failover. See
+[](tracker-leadership.md) for the concrete runbook. A migration procedure
+should:
 
 1. stop or disable writes on the current leader;
 2. export or copy the latest leader state through a documented path;
@@ -328,10 +329,11 @@ procedure should:
 4. mark the destination as writable leader;
 5. configure former leaders as read-only followers until explicitly promoted.
 
-Follower consistency checks may compare snapshot metadata, schema version,
-project ID, task IDs, statuses, lease metadata, and latest audit timestamps.
-Followers pay the cost of proving they are consistent with the leader before
-serving local read-only results.
+Follower checks report `leader`, `consistent`, `stale`, `diverged`, or
+`unverified`. They compare recorded follower metadata, project ID, and stable
+SQLite snapshot fingerprints when a leader check payload is available.
+Followers pay the cost of proving, or clearly labeling, their relationship to
+the leader before serving local read-only results.
 
 ## Acceptance Checklist
 

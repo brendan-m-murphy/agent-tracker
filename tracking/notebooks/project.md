@@ -96,3 +96,11 @@ Agents should wake only when new evidence exists.
   `remote-ssh` sends an envelope to a BP1 leader command over SSH.
 - Mutating remote operations are deliberately rejected until remote-operation
   idempotency is implemented outside the task-ingest command contract.
+
+## 2026-06-15 Tracker Leadership Metadata
+
+- Added explicit `tracker_authority` metadata for leader/follower checkouts.
+- Follower configs are read-only and refuse every coordinator mutation,
+  including stale lease recovery.
+- `check-follower` reports local snapshot consistency/staleness/divergence
+  without treating JSON exports as restore inputs for live SQLite state.

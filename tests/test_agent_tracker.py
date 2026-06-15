@@ -12,6 +12,7 @@ import sys
 import threading
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
+from datetime import datetime, timezone
 from io import StringIO
 from pathlib import Path
 from typing import Any, TextIO, cast
@@ -22,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from agent_tracker import cli  # noqa: E402
+from agent_tracker import db as db_module  # noqa: E402
 from agent_tracker import service as service_module  # noqa: E402
 from agent_tracker import skill_bootstrap as skill_bootstrap_module  # noqa: E402
 from agent_tracker.config import (  # noqa: E402
@@ -181,6 +183,13 @@ def write_project(root: Path) -> Path:
         encoding="utf-8",
     )
     return config_path
+
+
+def configure_tracker_authority(config_path: Path, authority: dict[str, Any]) -> None:
+    """Update a test project config with tracker authority metadata."""
+    payload = json.loads(config_path.read_text(encoding="utf-8"))
+    payload["tracker_authority"] = authority
+    config_path.write_text(json.dumps(payload), encoding="utf-8")
 
 
 def write_overview_project(root: Path) -> Path:
@@ -547,6 +556,77 @@ def test_coordination_policy_defaults_to_conservative_modes(tmp_path: Path) -> N
     config = load_config(write_project(tmp_path))
 
     assert config.coordination_policy == DEFAULT_COORDINATION_POLICY
+
+
+def test_tracker_authority_defaults_to_leader(tmp_path: Path) -> None:
+    """Projects are writable leaders unless configured as followers."""
+    config = load_config(write_project(tmp_path))
+
+    assert config.tracker_authority == {"role": "leader"}
+    assert config.raw["tracker_authority"] == {"role": "leader"}
+    assert config.mutation_refusal_reason() == ""
+
+
+def test_tracker_authority_accepts_read_only_follower_metadata(tmp_path: Path) -> None:
+    """Follower metadata is validated and becomes a mutation refusal reason."""
+    config_path = write_project(tmp_path)
+    payload = json.loads(config_path.read_text(encoding="utf-8"))
+    payload["tracker_authority"] = {
+        "role": "follower",
+        "tracker_id": "local-copy",
+        "leader_id": "bp1",
+        "generation": "travel-001",
+        "snapshot_id": "sha256:abc",
+        "snapshot_created_at": "2026-06-15T12:00:00+00:00",
+        "source_config_path": "/group/chem/acrg/brendan_for_codex/tracking/project.json",
+        "source_db_path": "/group/chem/acrg/brendan_for_codex/tracking/state.sqlite",
+        "max_snapshot_age_seconds": 3600,
+    }
+    config_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    config = load_config(config_path)
+
+    assert config.tracker_authority["role"] == "follower"
+    assert config.tracker_authority["leader_id"] == "bp1"
+    assert "read-only follower of bp1" in config.mutation_refusal_reason()
+    summary = config.path_summary()
+    assert summary["tracker_authority_role"] == "follower"
+    assert summary["tracker_authority_leader_id"] == "bp1"
+
+
+@pytest.mark.parametrize(
+    ("authority", "expected"),
+    [
+        ([], "config field 'tracker_authority' must be an object"),
+        ({"role": "observer"}, "config field 'tracker_authority.role' must be one of"),
+        ({"role": "follower"}, "tracker_authority.leader_id"),
+        (
+            {"role": "follower", "leader_id": "bp1", "max_snapshot_age_seconds": -1},
+            "max_snapshot_age_seconds",
+        ),
+        (
+            {
+                "role": "follower",
+                "leader_id": "bp1",
+                "snapshot_created_at": "not-a-date",
+            },
+            "snapshot_created_at",
+        ),
+    ],
+)
+def test_tracker_authority_rejects_malformed_metadata(
+    tmp_path: Path,
+    authority: object,
+    expected: str,
+) -> None:
+    """Tracker authority metadata fails during config load with clear errors."""
+    config_path = write_project(tmp_path)
+    payload = json.loads(config_path.read_text(encoding="utf-8"))
+    payload["tracker_authority"] = authority
+    config_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=expected):
+        load_config(config_path)
 
 
 def test_coordination_policy_accepts_configured_modes(tmp_path: Path) -> None:
@@ -1053,6 +1133,367 @@ def test_cli_init_project_can_write_canonical_config(tmp_path: Path) -> None:
     assert config_payload["task_source_root"] == str(project_root.resolve())
     assert config.canonical_config_path == config_path.resolve()
     assert not (project_root / ".gitignore").exists()
+
+
+def test_follower_status_reports_authority_and_refuses_mutations(tmp_path: Path) -> None:
+    """Follower configs remain inspectable but cannot write live state."""
+    config_path = write_project(tmp_path)
+    leader_coord = Coordinator(load_config(config_path))
+    leader_coord.import_tasks()
+    fingerprint = leader_coord.tracker_snapshot_summary()["fingerprint"]
+    configure_tracker_authority(
+        config_path,
+        {
+            "role": "follower",
+            "leader_id": "bp1",
+            "snapshot_id": fingerprint,
+            "snapshot_created_at": "2026-06-15T12:00:00+00:00",
+        },
+    )
+
+    status_code, status_stdout, status_stderr = run_cli_captured(
+        ["status", "--config", str(config_path), "--json"]
+    )
+    claim_code, _, claim_stderr = run_cli_captured(
+        [
+            "claim",
+            "--config",
+            str(config_path),
+            "--agent",
+            "agent-1",
+            "--task-id",
+            "ready",
+        ]
+    )
+    export_code, _, export_stderr = run_cli_captured(["export", "--config", str(config_path)])
+
+    status_payload = json.loads(status_stdout)
+    assert status_code == 0
+    assert status_stderr == ""
+    assert status_payload["tracker_authority"]["role"] == "follower"
+    assert status_payload["tracker_authority"]["write_allowed"] is False
+    assert status_payload["tracker_authority"]["leader_id"] == "bp1"
+    assert claim_code == 1
+    assert "read-only follower of bp1" in claim_stderr
+    assert export_code == 1
+    assert "read-only follower of bp1" in export_stderr
+    assert not (tmp_path / "snapshot.json").exists()
+    assert Coordinator(load_config(config_path)).get_task("ready").state == "ready"
+
+
+def test_follower_rejects_stale_lease_recovery_without_mutation(tmp_path: Path) -> None:
+    """Follower stale recovery is refused because it writes SQLite state."""
+    config_path = write_project(tmp_path)
+    leader_coord = Coordinator(load_config(config_path))
+    leader_coord.import_tasks()
+    claim = leader_coord.claim(agent_id="agent-1", task_id="ready")
+    with leader_coord.store.transaction(immediate=True) as conn:
+        conn.execute(
+            """
+            UPDATE tasks
+            SET lease_expires_at = ?
+            WHERE project_id = ? AND task_id = ?
+            """,
+            ("2000-01-01T00:00:00+00:00", "toy", "ready"),
+        )
+    fingerprint = leader_coord.tracker_snapshot_summary()["fingerprint"]
+    configure_tracker_authority(
+        config_path,
+        {"role": "follower", "leader_id": "bp1", "snapshot_id": fingerprint},
+    )
+
+    code, _, stderr = run_cli_captured(
+        ["status", "--config", str(config_path), "--recover-stale-leases", "--json"]
+    )
+
+    assert code == 1
+    assert "read-only follower of bp1" in stderr
+    with leader_coord.store.transaction() as conn:
+        row = conn.execute(
+            "SELECT status, lease_token FROM tasks WHERE project_id = ? AND task_id = ?",
+            ("toy", "ready"),
+        ).fetchone()
+    assert row["status"] == "claimed"
+    assert row["lease_token"] == claim.lease_token
+
+
+def test_check_follower_reports_consistency_stale_and_diverged(tmp_path: Path) -> None:
+    """Follower checks report snapshot freshness without writing state."""
+    config_path = write_project(tmp_path)
+    leader_coord = Coordinator(load_config(config_path))
+    leader_coord.import_tasks()
+    fingerprint = leader_coord.tracker_snapshot_summary()["fingerprint"]
+    configure_tracker_authority(
+        config_path,
+        {"role": "follower", "leader_id": "bp1", "snapshot_id": fingerprint},
+    )
+
+    consistent_code, consistent_stdout, consistent_stderr = run_cli_captured(
+        ["check-follower", "--config", str(config_path), "--json"]
+    )
+
+    consistent = json.loads(consistent_stdout)
+    assert consistent_code == 0
+    assert consistent_stderr == ""
+    assert consistent["consistency"]["status"] == "consistent"
+    assert consistent["local_snapshot"]["fingerprint"] == fingerprint
+
+    leader_json = tmp_path / "leader-check.json"
+    leader_json.write_text(
+        json.dumps(
+            {
+                "project_id": "toy",
+                "tracker_authority": {"role": "leader", "tracker_id": "bp1"},
+                "local_snapshot": {"fingerprint": f"sha256:{'0' * 64}"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    leader_stale_code, leader_stale_stdout, leader_stale_stderr = run_cli_captured(
+        [
+            "check-follower",
+            "--config",
+            str(config_path),
+            "--leader-json",
+            str(leader_json),
+            "--json",
+        ]
+    )
+
+    leader_stale = json.loads(leader_stale_stdout)
+    assert leader_stale_code == 0
+    assert leader_stale_stderr == ""
+    assert leader_stale["consistency"]["status"] == "stale"
+
+    configure_tracker_authority(
+        config_path,
+        {
+            "role": "follower",
+            "leader_id": "bp1",
+            "snapshot_id": fingerprint,
+            "snapshot_created_at": "2000-01-01T00:00:00+00:00",
+            "max_snapshot_age_seconds": 1,
+        },
+    )
+    stale_code, stale_stdout, stale_stderr = run_cli_captured(
+        ["check-follower", "--config", str(config_path), "--json"]
+    )
+
+    stale = json.loads(stale_stdout)
+    assert stale_code == 0
+    assert stale_stderr == ""
+    assert stale["consistency"]["status"] == "stale"
+
+    configure_tracker_authority(
+        config_path,
+        {"role": "follower", "leader_id": "bp1", "snapshot_id": "sha256:not-the-copy"},
+    )
+    diverged_code, diverged_stdout, diverged_stderr = run_cli_captured(
+        ["check-follower", "--config", str(config_path), "--json"]
+    )
+
+    diverged = json.loads(diverged_stdout)
+    assert diverged_code == 1
+    assert diverged_stderr == ""
+    assert diverged["consistency"]["status"] == "diverged"
+
+
+def test_tracker_snapshot_fingerprint_ignores_stale_lease_presentation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fingerprinting uses persisted rows, not time-dependent evaluated state."""
+    config_path = write_project(tmp_path)
+    coord = Coordinator(load_config(config_path))
+    coord.import_tasks()
+    coord.claim(agent_id="agent-1", task_id="ready")
+    with coord.store.transaction(immediate=True) as conn:
+        conn.execute(
+            """
+            UPDATE tasks
+            SET lease_expires_at = ?
+            WHERE project_id = ? AND task_id = ?
+            """,
+            ("2026-06-15T12:00:00+00:00", "toy", "ready"),
+        )
+    monkeypatch.setattr(
+        db_module,
+        "utcnow",
+        lambda: datetime(2026, 6, 15, 11, 59, tzinfo=timezone.utc),
+    )
+    before_expiry = coord.tracker_snapshot_summary()["fingerprint"]
+    assert coord.get_task("ready").state == "claimed"
+    monkeypatch.setattr(
+        db_module,
+        "utcnow",
+        lambda: datetime(2026, 6, 15, 12, 1, tzinfo=timezone.utc),
+    )
+
+    after_expiry = coord.tracker_snapshot_summary()["fingerprint"]
+
+    assert coord.get_task("ready").state == "ready"
+    assert after_expiry == before_expiry
+
+
+def test_check_follower_does_not_label_unproven_leader_mismatch_stale(
+    tmp_path: Path,
+) -> None:
+    """A leader mismatch is stale only when this follower matches recorded metadata."""
+    config_path = write_project(tmp_path)
+    coord = Coordinator(load_config(config_path))
+    coord.import_tasks()
+    configure_tracker_authority(
+        config_path,
+        {"role": "follower", "leader_id": "bp1"},
+    )
+    leader_json = tmp_path / "leader-check.json"
+    leader_json.write_text(
+        json.dumps(
+            {
+                "project_id": "toy",
+                "tracker_authority": {"role": "leader", "tracker_id": "bp1"},
+                "local_snapshot": {"fingerprint": f"sha256:{'0' * 64}"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    code, stdout, stderr = run_cli_captured(
+        [
+            "check-follower",
+            "--config",
+            str(config_path),
+            "--leader-json",
+            str(leader_json),
+            "--json",
+        ]
+    )
+
+    payload = json.loads(stdout)
+    assert code == 0
+    assert stderr == ""
+    assert payload["consistency"]["status"] == "unverified"
+    assert "no matching recorded snapshot_id" in payload["consistency"]["reason"]
+
+
+def test_check_follower_rejects_malformed_leader_fingerprint_as_unverified(
+    tmp_path: Path,
+) -> None:
+    """Malformed leader check payloads do not become stale evidence."""
+    config_path = write_project(tmp_path)
+    coord = Coordinator(load_config(config_path))
+    coord.import_tasks()
+    fingerprint = coord.tracker_snapshot_summary()["fingerprint"]
+    configure_tracker_authority(
+        config_path,
+        {"role": "follower", "leader_id": "bp1", "snapshot_id": fingerprint},
+    )
+    leader_json = tmp_path / "leader-check.json"
+    leader_json.write_text(
+        json.dumps(
+            {
+                "project_id": "toy",
+                "tracker_authority": {"role": "leader", "tracker_id": "bp1"},
+                "local_snapshot": {"fingerprint": "sha256:not-a-real-digest"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    code, stdout, stderr = run_cli_captured(
+        [
+            "check-follower",
+            "--config",
+            str(config_path),
+            "--leader-json",
+            str(leader_json),
+            "--json",
+        ]
+    )
+
+    payload = json.loads(stdout)
+    assert code == 0
+    assert stderr == ""
+    assert payload["consistency"]["status"] == "unverified"
+    assert "valid snapshot fingerprint" in payload["consistency"]["reason"]
+
+
+def test_check_follower_rejects_follower_payload_as_leader_evidence(
+    tmp_path: Path,
+) -> None:
+    """A same-project follower payload cannot prove the configured leader advanced."""
+    config_path = write_project(tmp_path)
+    coord = Coordinator(load_config(config_path))
+    coord.import_tasks()
+    fingerprint = coord.tracker_snapshot_summary()["fingerprint"]
+    configure_tracker_authority(
+        config_path,
+        {"role": "follower", "leader_id": "bp1", "snapshot_id": fingerprint},
+    )
+    leader_json = tmp_path / "leader-check.json"
+    leader_json.write_text(
+        json.dumps(
+            {
+                "project_id": "toy",
+                "tracker_authority": {"role": "follower", "tracker_id": "bp1-copy"},
+                "local_snapshot": {"fingerprint": f"sha256:{'0' * 64}"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    code, stdout, stderr = run_cli_captured(
+        [
+            "check-follower",
+            "--config",
+            str(config_path),
+            "--leader-json",
+            str(leader_json),
+            "--json",
+        ]
+    )
+
+    payload = json.loads(stdout)
+    assert code == 0
+    assert stderr == ""
+    assert payload["consistency"]["status"] == "unverified"
+    assert "not leader" in payload["consistency"]["reason"]
+
+
+def test_check_follower_requires_leader_project_id_before_stale(
+    tmp_path: Path,
+) -> None:
+    """Leader fingerprints without project identity cannot prove staleness."""
+    config_path = write_project(tmp_path)
+    coord = Coordinator(load_config(config_path))
+    coord.import_tasks()
+    fingerprint = coord.tracker_snapshot_summary()["fingerprint"]
+    configure_tracker_authority(
+        config_path,
+        {"role": "follower", "leader_id": "bp1", "snapshot_id": fingerprint},
+    )
+    leader_json = tmp_path / "leader-check.json"
+    leader_json.write_text(
+        json.dumps({"local_snapshot": {"fingerprint": f"sha256:{'0' * 64}"}}),
+        encoding="utf-8",
+    )
+
+    code, stdout, stderr = run_cli_captured(
+        [
+            "check-follower",
+            "--config",
+            str(config_path),
+            "--leader-json",
+            str(leader_json),
+            "--json",
+        ]
+    )
+
+    payload = json.loads(stdout)
+    assert code == 0
+    assert stderr == ""
+    assert payload["consistency"]["status"] == "unverified"
+    assert "project_id" in payload["consistency"]["reason"]
 
 
 def test_cli_init_project_refuses_to_overwrite_files(tmp_path: Path) -> None:

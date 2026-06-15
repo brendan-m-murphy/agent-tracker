@@ -2386,6 +2386,43 @@ class Store:
             "audit": audit,
         }
 
+    def consistency_snapshot(self, project_id: str) -> dict[str, Any]:
+        """Return persisted rows used for tracker consistency fingerprints."""
+        tables: dict[str, list[dict[str, Any]]] = {}
+        with self.transaction(read_only=True) as conn:
+            table_names = [
+                str(row["name"])
+                for row in conn.execute(
+                    """
+                    SELECT name
+                    FROM sqlite_master
+                    WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+                    ORDER BY name
+                    """
+                )
+            ]
+            for table_name in table_names:
+                quoted = _quote_identifier(table_name)
+                columns = [
+                    str(row["name"])
+                    for row in conn.execute(f"PRAGMA table_info({quoted})")
+                ]
+                if "project_id" in columns:
+                    rows = [
+                        _row_dict(row)
+                        for row in conn.execute(
+                            f"SELECT * FROM {quoted} WHERE project_id = ?",
+                            (project_id,),
+                        )
+                    ]
+                else:
+                    rows = [_row_dict(row) for row in conn.execute(f"SELECT * FROM {quoted}")]
+                tables[table_name] = sorted(
+                    rows,
+                    key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":")),
+                )
+        return {"project_id": project_id, "tables": tables}
+
     def _finish_task(
         self,
         project_id: str,
@@ -2891,6 +2928,16 @@ def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
         (table_name,),
     ).fetchone()
     return row is not None
+
+
+def _row_dict(row: sqlite3.Row) -> dict[str, Any]:
+    """Return a plain dictionary for a SQLite row."""
+    return {key: row[key] for key in row.keys()}
+
+
+def _quote_identifier(identifier: str) -> str:
+    """Quote a SQLite identifier."""
+    return '"' + identifier.replace('"', '""') + '"'
 
 
 def _clean_idempotency_key(idempotency_key: str) -> str:
