@@ -1292,6 +1292,18 @@ persisted in SQLite with a semantic request digest, so a retry with the same
 command body returns the stored result while a reused key with different command
 content is rejected without another queue mutation.
 
+## Use A Remote Tracker Leader
+
+Use a remote tracker leader when the writable queue should live on BP1 or
+another private host and local clients should call tracker operations over SSH
+or a later localhost REST tunnel. The leader host opens SQLite locally and
+clients send domain operation requests; clients never mount or open the leader
+SQLite database.
+
+See [](remote-tracker-transport-contract.md) for the operation envelope,
+supported operations, error codes, idempotency expectations, and how this
+leader-client path differs from subordinate worker task-ingest and event spool.
+
 ## Export Audit State
 
 Write a snapshot:

@@ -15,6 +15,9 @@ Current implementation status:
   processed by the canonical project config.
 
 Remote workers must not open the canonical SQLite database directly.
+When BP1 is the tracker leader and a local client calls BP1 for coordinator
+operations, that is covered by [](remote-tracker-transport-contract.md), not by
+this worker launch contract.
 
 ## Authorities
 

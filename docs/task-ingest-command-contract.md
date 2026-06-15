@@ -16,6 +16,12 @@ shared filesystems, and SSH-backed Codex projects. Future adapters can expose
 the same request and response payloads through MCP or HTTP, but the service
 layer remains the owner of SQLite writes.
 
+Task-ingest is for subordinate workers that cannot or should not mutate queue
+state directly. When BP1 itself is the writable tracker leader and local clients
+call it over SSH or a localhost REST tunnel, use the separate
+[](remote-tracker-transport-contract.md) operation contract instead of writing
+task-ingest files to a non-leader checkout.
+
 The canonical project processes local filesystem command files with:
 
 ```bash

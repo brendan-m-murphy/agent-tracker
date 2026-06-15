@@ -1,6 +1,6 @@
 # Agent Tracker Self-Dogfood Project Notebook
 
-- Last reviewed: 2026-06-09
+- Last reviewed: 2026-06-15
 - Owner: project-manager
 - Sources:
   - docs/research/2026-06-08-coordination-intake-dispatch.md
@@ -77,3 +77,14 @@ Agents should wake only when new evidence exists.
 - Launch succeeded with return code 0. Local report artifact: /private/tmp/agent-tracker-bp1-smoke-state/workers/bp1-hpc-ci/agent-tracker-bp1-smoke-bp1-hpc-ci-cdd20fcc6750/report.md. Remote report artifact: /group/chem/acrg/brendan_for_codex/hpc-ci-project-tracker/.agent-tracker/workers/agent-tracker-bp1-smoke-bp1-hpc-ci-cdd20fcc6750/report.md.
 - Remote status report: tracker is on main at b20f965, clean, tracking origin/main. Ready work: acrg-data-validation-profiles, hpc-ci-collect-hpc-validation, hpc-ci-compare-design. No active or review/integration work was visible from committed tracker files. Blocked follow-ups include hpc-ci-pr-collection-automation, hpc-ci-compare-implementation, hpc-ci-worktrees, and hpc-ci-report-sync-cleanup.
 - Structural limitations reported by the remote worker: project-manager skill was not available in that Codex session; no local .venv exists; uv status/overview was blocked by cache/environment constraints; default python3 is 3.6.8 so scripts/hpc_tracker.py needs python3.11 or an environment wrapper. The report was derived directly from committed tracker files and recent notes/results.
+
+## 2026-06-15 BP1 Remote Tracker Contract
+
+- Added `docs/remote-tracker-transport-contract.md` to define BP1-as-leader
+  tracker operation calls separately from subordinate worker task-ingest and
+  event spool.
+- Design decision: the BP1 leader opens its local SQLite database and clients
+  send domain operation envelopes over SSH or a later localhost REST tunnel.
+  Clients must not mount, copy, or open the leader SQLite file.
+- Follower state is read-only until an explicit leadership migration promotes a
+  different checkout.

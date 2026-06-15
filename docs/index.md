@@ -10,6 +10,7 @@ operations
 notebooks
 planning
 task-ingest-command-contract
+remote-tracker-transport-contract
 worker-launch-contract
 remote-spooling-ssh-codex
 task-plans

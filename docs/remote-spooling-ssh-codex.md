@@ -126,3 +126,8 @@ End-to-end SSH/Codex testing should cover both event-spool pull/ingest behavior
 and task-ingest request/response processing. `launch-worker` can execute SSH
 workspace commands, but remote workers still mutate queue state by writing
 task-ingest command files for the canonical processor to apply.
+
+If BP1 is the writable tracker leader and a local coordinator is calling BP1
+for tracker operations, use [](remote-tracker-transport-contract.md). That
+leader-client path is online request/response; this spool runbook is for
+subordinate workers publishing facts or command files back to their coordinator.

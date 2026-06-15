@@ -430,6 +430,11 @@ files in `commands.inbox`; names ending in `.partial`, `.part`, or `.tmp` are
 ignored so writers can publish atomically. Responses are written before the
 request is moved to `done` or `error`.
 
+Task-ingest command paths are for subordinate workers. A BP1-hosted writable
+tracker leader should expose domain operations through the separate
+[](remote-tracker-transport-contract.md) rather than asking clients to open or
+copy the BP1 SQLite file.
+
 ## Workspace Registry
 
 The optional `workspaces` object gives coordinators stable names for local or
