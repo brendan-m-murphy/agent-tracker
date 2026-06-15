@@ -14,7 +14,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, TextIO, cast
 
 import pytest
 
@@ -33,15 +33,18 @@ from agent_tracker.config import (  # noqa: E402
     SUPPORTED_CONFIG_SCHEMA_VERSION,
     load_config,
 )
-from agent_tracker.db import DB_SCHEMA_VERSION, DB_SCHEMA_VERSION_KEY  # noqa: E402
+from agent_tracker.db import DB_SCHEMA_VERSION, DB_SCHEMA_VERSION_KEY, Store  # noqa: E402
 from agent_tracker.mcp_tools import AgentTrackerTools  # noqa: E402
 from agent_tracker.models import (  # noqa: E402
     INTEGRATION_STATES,
     REVIEW_STATES,
     InterventionRecord,
+    RequirementState,
+    TaskRecord,
     TaskState,
 )
 from agent_tracker.rendering import HumanOutputRenderer  # noqa: E402
+from agent_tracker.repositories import CoordinatorRepository  # noqa: E402
 from agent_tracker.service import Coordinator  # noqa: E402
 from agent_tracker.skill_bootstrap import (  # noqa: E402
     available_skill_names,
@@ -221,6 +224,50 @@ def write_overview_project(root: Path) -> Path:
     )
     task_path.write_text(json.dumps(payload), encoding="utf-8")
     return config_path
+
+
+class _InMemoryReadRepository:
+    """Test-only repository for service behavior that does not require SQLite."""
+
+    def __init__(
+        self,
+        path: Path,
+        states: list[TaskState],
+        completion_records: list[dict[str, str]] | None = None,
+    ):
+        self.path = path
+        self._states = states
+        self._completion_records = completion_records or []
+        self.task_state_recovery_requests: list[bool] = []
+        self.recent_completion_projects: list[str] = []
+
+    def task_states(
+        self,
+        project_id: str,
+        *,
+        recover_stale_leases: bool = False,
+    ) -> list[TaskState]:
+        self.task_state_recovery_requests.append(recover_stale_leases)
+        return [_copy_task_state(state) for state in self._states]
+
+    def recent_completion_records(self, project_id: str) -> list[dict[str, str]]:
+        self.recent_completion_projects.append(project_id)
+        return [dict(record) for record in self._completion_records]
+
+
+def _copy_task_state(state: TaskState) -> TaskState:
+    return replace(
+        state,
+        task=replace(
+            state.task,
+            execution=dict(state.task.execution),
+            validation_checks=list(state.task.validation_checks),
+            evidence=list(state.task.evidence),
+            metadata=dict(state.task.metadata),
+        ),
+        requirements=list(state.requirements),
+        evidence=list(state.evidence),
+    )
 
 
 class LoopbackSFTPServer:
@@ -1072,6 +1119,119 @@ def test_imported_non_ready_statuses_compute_to_themselves(
         assert "ready" in payload["active"]
     else:
         assert "ready" not in payload["active"]
+
+
+def test_sqlite_store_satisfies_coordinator_repository(tmp_path: Path) -> None:
+    """The production store implements the domain repository protocol."""
+    repository: CoordinatorRepository = Store(tmp_path / "state.sqlite")
+
+    assert repository.path == tmp_path / "state.sqlite"
+
+
+def test_coordinator_uses_injected_repository_for_service_payloads(
+    tmp_path: Path,
+) -> None:
+    """Service read behavior can be tested without opening SQLite."""
+    config = load_config(write_project(tmp_path))
+    repository_path = tmp_path / "in-memory.sqlite"
+    repository = _InMemoryReadRepository(
+        repository_path,
+        [
+            TaskState(
+                task=TaskRecord(
+                    "ready",
+                    "Ready",
+                    repo="library",
+                    metadata={"roles": ["worker"]},
+                ),
+                state="ready",
+                evidence=["file:ready.txt"],
+            ),
+            TaskState(
+                task=TaskRecord("active", "Active", repo="library"),
+                state="in_progress",
+                lease_agent_id="agent-1",
+            ),
+            TaskState(
+                task=TaskRecord("blocked", "Blocked", repo="library"),
+                state="blocked",
+                requirements=[
+                    RequirementState(
+                        description="Needs ready",
+                        satisfied=False,
+                        detail="ready: pending",
+                    )
+                ],
+            ),
+        ],
+    )
+
+    coord = Coordinator(config, repository=cast(Any, repository))
+
+    assert [state.task.task_id for state in coord.ready_tasks(repo="library", role="worker")] == [
+        "ready"
+    ]
+    payload = coord.status_payload(recover_stale_leases=True)
+
+    assert payload["db_path"] == str(repository_path)
+    assert payload["ready"] == ["ready"]
+    assert payload["active"] == ["active"]
+    assert payload["blocked"] == ["blocked"]
+    assert repository.task_state_recovery_requests == [False, True]
+    assert not config.db_path.exists()
+    assert not repository_path.exists()
+
+
+def test_overview_payload_uses_injected_repository_completion_records(
+    tmp_path: Path,
+) -> None:
+    """Overview grouping can use repository-provided domain records."""
+    config = load_config(write_project(tmp_path))
+    repository = _InMemoryReadRepository(
+        tmp_path / "in-memory.sqlite",
+        [
+            TaskState(task=TaskRecord("ready", "Ready"), state="ready"),
+            TaskState(
+                task=TaskRecord("done", "Done", status="done"),
+                state="done",
+                evidence=["git:abc123"],
+            ),
+        ],
+        completion_records=[
+            {
+                "task_id": "done",
+                "action": "task.complete",
+                "actor": "agent-1",
+                "completed_at": "2026-06-15T12:00:00+00:00",
+            }
+        ],
+    )
+
+    payload = Coordinator(config, repository=cast(Any, repository)).overview_payload(limit=0)
+
+    assert payload["counts"]["ready"] == 1
+    assert payload["counts"]["recently_completed"] == 1
+    completed = payload["groups"]["recently_completed"][0]
+    assert completed["id"] == "done"
+    assert completed["latest_evidence"] == "git:abc123"
+    assert completed["completed_by"] == "agent-1"
+    assert repository.recent_completion_projects == [config.project_id]
+    assert not config.db_path.exists()
+
+
+def test_coordinator_rejects_db_path_with_injected_repository(tmp_path: Path) -> None:
+    """Injected repositories own their path, so db_path cannot also be supplied."""
+    config = load_config(write_project(tmp_path))
+    repository = _InMemoryReadRepository(tmp_path / "in-memory.sqlite", [])
+
+    with pytest.raises(ValueError, match="db_path cannot be used"):
+        Coordinator(
+            config,
+            db_path=tmp_path / "other.sqlite",
+            repository=cast(Any, repository),
+        )
+
+    assert not config.db_path.exists()
 
 
 def test_overview_payload_groups_tasks_with_audit_backed_recent_completion(

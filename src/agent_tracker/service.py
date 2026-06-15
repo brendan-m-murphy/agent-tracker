@@ -50,6 +50,7 @@ from agent_tracker.models import (
 )
 from agent_tracker.plugins import load_plugin
 from agent_tracker.rendering import DefaultPromptRenderer
+from agent_tracker.repositories import CoordinatorRepository
 
 _SSH_SPOOL_SCHEMES = {"ssh", "sftp"}
 _DISABLED_KNOWN_HOSTS = {"none", "off", "false", "disabled"}
@@ -66,14 +67,28 @@ class _GitBranchCheck(TypedDict):
 class Coordinator:
     """Coordinate tasks for one configured project."""
 
-    def __init__(self, config: ProjectConfig, db_path: str | Path | None = None):
+    def __init__(
+        self,
+        config: ProjectConfig,
+        db_path: str | Path | None = None,
+        *,
+        repository: CoordinatorRepository | None = None,
+    ):
+        if repository is not None and db_path is not None:
+            raise ValueError("db_path cannot be used when repository is provided")
         self.config = config
-        self.store = Store(db_path or config.db_path)
+        if repository is None:
+            repository = Store(db_path or config.db_path)
+        self._repository: CoordinatorRepository = repository
+        # Public compatibility surface: tests and advanced callers inspect
+        # SQLite-specific helpers on ``coord.store``. The constructor protocol is
+        # the repository boundary for service-level adapters.
+        self.store: Any = repository
 
     def init(self) -> None:
         """Initialize storage for the configured project."""
         self._ensure_mutation_allowed()
-        self.store.upsert_project(self.config)
+        self._repository.upsert_project(self.config)
 
     def import_tasks(self, *, reconcile_runtime_state: bool = False) -> int:
         """Import configured tasks through the configured importer."""
@@ -82,7 +97,7 @@ class Coordinator:
         if importer is None:
             raise RuntimeError("task importer is not configured")
         tasks, dependencies = importer.load_tasks(self.config)
-        self.store.import_tasks(
+        self._repository.import_tasks(
             self.config,
             tasks,
             dependencies,
@@ -92,7 +107,7 @@ class Coordinator:
 
     def task_states(self, *, recover_stale_leases: bool = False) -> list[TaskState]:
         """Return all evaluated task states."""
-        return self.store.task_states(
+        return self._repository.task_states(
             self.config.project_id,
             recover_stale_leases=recover_stale_leases,
         )
@@ -121,7 +136,7 @@ class Coordinator:
 
     def get_task(self, task_id: str, *, recover_stale_leases: bool = False) -> TaskState:
         """Return one evaluated task state."""
-        return self.store.get_task_state(
+        return self._repository.get_task_state(
             self.config.project_id,
             task_id,
             recover_stale_leases=recover_stale_leases,
@@ -138,7 +153,7 @@ class Coordinator:
     ) -> Claim:
         """Claim a ready task."""
         self._ensure_mutation_allowed()
-        return self.store.claim_task(
+        return self._repository.claim_task(
             self.config.project_id,
             agent_id=agent_id,
             task_id=task_id,
@@ -157,7 +172,7 @@ class Coordinator:
     ) -> Claim:
         """Extend a task lease."""
         self._ensure_mutation_allowed()
-        return self.store.heartbeat(
+        return self._repository.heartbeat(
             self.config.project_id,
             task_id,
             lease_token=lease_token,
@@ -190,7 +205,7 @@ class Coordinator:
             KeyError: If the task does not exist.
         """
         self._ensure_mutation_allowed()
-        self.store.complete_task(
+        self._repository.complete_task(
             self.config.project_id,
             task_id,
             lease_token=lease_token,
@@ -202,7 +217,7 @@ class Coordinator:
     def fail(self, task_id: str, *, lease_token: str, reason: str, agent_id: str = "") -> None:
         """Fail a leased task."""
         self._ensure_mutation_allowed()
-        self.store.fail_task(
+        self._repository.fail_task(
             self.config.project_id,
             task_id,
             lease_token=lease_token,
@@ -234,7 +249,7 @@ class Coordinator:
             KeyError: If the task does not exist.
         """
         self._ensure_mutation_allowed()
-        return self.store.release_task(
+        return self._repository.release_task(
             self.config.project_id,
             task_id,
             lease_token=lease_token,
@@ -264,7 +279,7 @@ class Coordinator:
             KeyError: If the task does not exist.
         """
         self._ensure_mutation_allowed()
-        self.store.submit_review_task(
+        self._repository.submit_review_task(
             self.config.project_id,
             task_id,
             lease_token=lease_token,
@@ -297,7 +312,7 @@ class Coordinator:
             KeyError: If the task does not exist.
         """
         self._ensure_mutation_allowed()
-        self.store.await_integration_task(
+        self._repository.await_integration_task(
             self.config.project_id,
             task_id,
             lease_token=lease_token,
@@ -335,7 +350,7 @@ class Coordinator:
         self._ensure_mutation_allowed()
         if not agent_id.strip():
             raise ValueError("agent is required when resolving review state")
-        self.store.resolve_review_task(
+        self._repository.resolve_review_task(
             self.config.project_id,
             task_id,
             status=status,
@@ -374,7 +389,7 @@ class Coordinator:
         self._ensure_mutation_allowed()
         if not agent_id.strip():
             raise ValueError("agent is required when resolving integration state")
-        self.store.resolve_integration_task(
+        self._repository.resolve_integration_task(
             self.config.project_id,
             task_id,
             status=status,
@@ -387,11 +402,11 @@ class Coordinator:
     def record_evidence(self, task_id: str, uri: str, *, actor: str = "system") -> bool:
         """Record evidence for a task."""
         self._ensure_mutation_allowed()
-        return self.store.record_evidence(self.config.project_id, task_id, uri, actor=actor)
+        return self._repository.record_evidence(self.config.project_id, task_id, uri, actor=actor)
 
     def completion_integrity_payload(self) -> dict[str, Any]:
         """Return a deterministic diagnostic for completed task evidence."""
-        issues = self.store.completion_integrity_issues(self.config.project_id)
+        issues = self._repository.completion_integrity_issues(self.config.project_id)
         issues.extend(_completion_file_evidence_git_issues(self.config, self.task_states()))
         return {
             "project_id": self.config.project_id,
@@ -416,7 +431,7 @@ class Coordinator:
         kind = event.kind.strip() or "event"
         task_id = event.task_id.strip()
         event = EventRecord(event_id=event_id, kind=kind, task_id=task_id, payload=event.payload)
-        return self.store.record_event(self.config.project_id, event, actor=actor)
+        return self._repository.record_event(self.config.project_id, event, actor=actor)
 
     def record_intake(
         self,
@@ -446,7 +461,7 @@ class Coordinator:
             tags=_clean_tags(tags or []),
             metadata=metadata or {},
         )
-        return self.store.record_intake(self.config.project_id, record, actor=actor)
+        return self._repository.record_intake(self.config.project_id, record, actor=actor)
 
     def record_structured_intake(
         self,
@@ -488,7 +503,7 @@ class Coordinator:
             tags=_clean_tags(tags or []),
             metadata=metadata or {},
         )
-        return self.store.record_intake(self.config.project_id, record, actor=actor)
+        return self._repository.record_intake(self.config.project_id, record, actor=actor)
 
     def intake_records(
         self,
@@ -501,7 +516,7 @@ class Coordinator:
         """Return raw project intake records."""
         if limit < 0:
             raise ValueError("limit must be greater than or equal to zero")
-        return self.store.intake_records(
+        return self._repository.intake_records(
             self.config.project_id,
             status=_first_text(status),
             kind=_first_text(kind),
@@ -524,7 +539,7 @@ class Coordinator:
             raise ValueError("intake id is required")
         if cleaned_status not in INTAKE_STATES:
             raise ValueError(f"invalid intake status: {cleaned_status}")
-        return self.store.update_intake_status(
+        return self._repository.update_intake_status(
             self.config.project_id,
             cleaned_intake_id,
             cleaned_status,
@@ -614,7 +629,7 @@ class Coordinator:
             task=task,
             requirements=_clean_requirements(requirements or []),
         )
-        return self.store.record_proposed_task(
+        return self._repository.record_proposed_task(
             self.config.project_id,
             proposal,
             actor=actor,
@@ -742,7 +757,7 @@ class Coordinator:
             task=task,
             requirements=_clean_requirements(requirements or []),
         )
-        return self.store.record_planned_task(
+        return self._repository.record_planned_task(
             self.config.project_id,
             intake,
             proposal,
@@ -759,7 +774,7 @@ class Coordinator:
         """Return proposed task contracts."""
         if limit < 0:
             raise ValueError("limit must be greater than or equal to zero")
-        return self.store.proposed_task_records(
+        return self._repository.proposed_task_records(
             self.config.project_id,
             status=_first_text(status),
             intake_id=_first_text(intake_id),
@@ -791,7 +806,7 @@ class Coordinator:
             raise ValueError("proposal id is required")
         if metadata is not None and not isinstance(metadata, dict):
             raise ValueError("proposal metadata must be a JSON object")
-        current = self.store.proposed_task_record(self.config.project_id, cleaned_proposal_id)
+        current = self._repository.proposed_task_record(self.config.project_id, cleaned_proposal_id)
         if current is None:
             raise ValueError(f"unknown proposed task: {cleaned_proposal_id}")
 
@@ -857,7 +872,7 @@ class Coordinator:
                 else _clean_requirements(requirements)
             ),
         )
-        return self.store.update_proposed_task(
+        return self._repository.update_proposed_task(
             self.config.project_id,
             cleaned_proposal_id,
             proposal,
@@ -975,7 +990,7 @@ class Coordinator:
         cleaned_proposal_id = _first_text(proposal_id)
         if not cleaned_proposal_id:
             raise ValueError("proposal id is required")
-        proposal = self.store.promote_proposed_task(
+        proposal = self._repository.promote_proposed_task(
             self.config.project_id,
             cleaned_proposal_id,
             actor=actor,
@@ -995,7 +1010,7 @@ class Coordinator:
         cleaned_proposal_id = _first_text(proposal_id)
         if not cleaned_proposal_id:
             raise ValueError("proposal id is required")
-        proposal = self.store.withdraw_proposed_task(
+        proposal = self._repository.withdraw_proposed_task(
             self.config.project_id,
             cleaned_proposal_id,
             actor=actor,
@@ -1043,7 +1058,7 @@ class Coordinator:
             summary=_first_text(summary),
             metadata=metadata or {},
         )
-        return self.store.record_intervention(
+        return self._repository.record_intervention(
             self.config.project_id,
             record,
             actor=actor,
@@ -1066,7 +1081,7 @@ class Coordinator:
         cleaned_reason = _first_text(reason)
         if cleaned_reason and cleaned_reason not in INTERVENTION_REASONS:
             raise ValueError(f"invalid intervention reason: {cleaned_reason}")
-        return self.store.intervention_records(
+        return self._repository.intervention_records(
             self.config.project_id,
             status=cleaned_status,
             reason=cleaned_reason,
@@ -1087,7 +1102,7 @@ class Coordinator:
         cleaned_intervention_id = _first_text(intervention_id)
         if not cleaned_intervention_id:
             raise ValueError("intervention id is required")
-        return self.store.resolve_intervention(
+        return self._repository.resolve_intervention(
             self.config.project_id,
             cleaned_intervention_id,
             resolution=_first_text(resolution),
@@ -1176,7 +1191,7 @@ class Coordinator:
         target_key = _notification_target_key(target_payload)
         payload_hash = _notification_payload_hash(prepared_payload)
         existing = (
-            self.store.notification_delivery(
+            self._repository.notification_delivery(
                 self.config.project_id,
                 target_key,
                 channel="pull_request_comment",
@@ -1223,7 +1238,7 @@ class Coordinator:
                 timeout_seconds=timeout_seconds,
                 path=Path(setup["repo"]["path"]),
             )
-            record = self.store.upsert_notification_delivery(
+            record = self._repository.upsert_notification_delivery(
                 self.config.project_id,
                 target_key=target_key,
                 channel="pull_request_comment",
@@ -1267,7 +1282,7 @@ class Coordinator:
             "setup_issues": setup.get("issues", []),
         }
         written_path = PreparedPrNotificationExporter().export(path, payload_to_write)
-        record = self.store.upsert_notification_delivery(
+        record = self._repository.upsert_notification_delivery(
             self.config.project_id,
             target_key=target_key,
             channel="pull_request_comment",
@@ -1549,7 +1564,7 @@ class Coordinator:
             },
         )
         try:
-            existing = self.store.begin_task_ingest_idempotency(
+            existing = self._repository.begin_task_ingest_idempotency(
                 self.config.project_id,
                 idempotency_key,
                 request_digest=request_digest,
@@ -1571,21 +1586,21 @@ class Coordinator:
         try:
             applied_result = self._apply_task_command(request)
         except _TaskCommandRejected:
-            self.store.discard_task_ingest_idempotency(
+            self._repository.discard_task_ingest_idempotency(
                 self.config.project_id,
                 idempotency_key,
                 request_digest=request_digest,
             )
             raise
         except KeyError as exc:
-            self.store.discard_task_ingest_idempotency(
+            self._repository.discard_task_ingest_idempotency(
                 self.config.project_id,
                 idempotency_key,
                 request_digest=request_digest,
             )
             raise _TaskCommandRejected("invalid_payload", str(exc)) from exc
         except ValueError as exc:
-            self.store.discard_task_ingest_idempotency(
+            self._repository.discard_task_ingest_idempotency(
                 self.config.project_id,
                 idempotency_key,
                 request_digest=request_digest,
@@ -1597,7 +1612,7 @@ class Coordinator:
             status="succeeded",
             result=applied_result,
         )
-        self.store.finish_task_ingest_idempotency(
+        self._repository.finish_task_ingest_idempotency(
             self.config.project_id,
             idempotency_key,
             request_digest=request_digest,
@@ -2030,7 +2045,7 @@ class Coordinator:
         )
         if exporter is None:
             raise RuntimeError("exporter is not configured")
-        snapshot = self.store.snapshot(self.config.project_id)
+        snapshot = self._repository.snapshot(self.config.project_id)
         return exporter.export(self.config, snapshot)
 
     def status_payload(self, *, recover_stale_leases: bool = False) -> dict[str, Any]:
@@ -2039,8 +2054,8 @@ class Coordinator:
         return {
             "project_id": self.config.project_id,
             "name": self.config.name,
-            "db_path": str(self.store.path),
-            **self.config.path_summary(db_path=self.store.path),
+            "db_path": str(self._repository.path),
+            **self.config.path_summary(db_path=self._repository.path),
             "tasks": [state_to_dict(state) for state in states],
             "ready": [state.task.task_id for state in states if state.state == "ready"],
             "active": [state.task.task_id for state in states if state.state in ACTIVE_STATES],
@@ -2062,7 +2077,7 @@ class Coordinator:
             raise ValueError("limit must be greater than or equal to zero")
         states = self.task_states(recover_stale_leases=recover_stale_leases)
         states_by_id = {state.task.task_id: state for state in states}
-        completion_records = self.store.recent_completion_records(self.config.project_id)
+        completion_records = self._repository.recent_completion_records(self.config.project_id)
         completion_records_by_task = {record["task_id"]: record for record in completion_records}
         recently_completed = [
             state
@@ -2080,8 +2095,8 @@ class Coordinator:
         return {
             "project_id": self.config.project_id,
             "name": self.config.name,
-            "db_path": str(self.store.path),
-            **self.config.path_summary(db_path=self.store.path),
+            "db_path": str(self._repository.path),
+            **self.config.path_summary(db_path=self._repository.path),
             "limit": limit,
             "counts": {key: len(value) for key, value in grouped_states.items()},
             "groups": {
@@ -2125,7 +2140,7 @@ class Coordinator:
         if state.state == "done":
             completion_records = {
                 record["task_id"]: record
-                for record in self.store.recent_completion_records(self.config.project_id)
+                for record in self._repository.recent_completion_records(self.config.project_id)
             }
             completion_record = completion_records.get(state.task.task_id)
         return _overview_state_to_dict(
@@ -2135,10 +2150,10 @@ class Coordinator:
 
     def path_summary(self) -> dict[str, str]:
         """Return resolved paths used by this coordinator."""
-        return self.config.path_summary(db_path=self.store.path)
+        return self.config.path_summary(db_path=self._repository.path)
 
     def _ensure_mutation_allowed(self) -> None:
-        reason = self.config.mutation_refusal_reason(self.store.path)
+        reason = self.config.mutation_refusal_reason(self._repository.path)
         if reason:
             raise ValueError(reason)
 

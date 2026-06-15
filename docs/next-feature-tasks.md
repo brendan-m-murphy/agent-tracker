@@ -185,6 +185,13 @@ Dependency note:
 
 ### 5. Add A Repository Boundary For In-Memory Tests
 
+Status:
+
+- Initial boundary implemented: `Coordinator` accepts an injected domain
+  repository while continuing to default to the SQLite-backed `Store`.
+- CLI and plugin callers still construct `Coordinator` the same way; in-memory
+  repositories are test fixtures, not a new user-facing storage mode.
+
 Goal:
 
 - Make service tests cheaper and less coupled to SQLite file setup by placing a
@@ -208,6 +215,14 @@ Acceptance criteria:
   import/claim/complete flows.
 - The abstraction does not force plugin or CLI callers to know about test-only
   repository types.
+
+Follow-up boundary work:
+
+- Add broader repository contract tests before moving queue mutation tests away
+  from SQLite.
+- Keep remote tracker transports behind the same domain operations; do not
+  expose SQL connections, transactions, or migration behavior through the
+  repository interface.
 
 ### 6. Add An MCP Server Entrypoint
 
